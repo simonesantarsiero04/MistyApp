@@ -44,28 +44,28 @@ import androidx.compose.ui.unit.dp
 
 @Composable
 fun SkillsScreen(viewModel: MistyViewModel) {
-    val controlState by viewModel.controlState.collectAsState()
+    val skillsState by viewModel.skillsState.collectAsState()
 
     LaunchedEffect(Unit) { viewModel.loadSkills() }
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Header con titolo e pulsante Reload
         SkillsHeader(
-            isLoading = controlState.isLoadingSkills,
+            isLoading = skillsState.isLoadingSkills,
             onReload  = { viewModel.loadSkills() },
             onStopAll = { viewModel.cancelAllSkills() }
         )
 
         when {
             // Caricamento in corso al primo avvio (lista ancora vuota)
-            controlState.isLoadingSkills && controlState.skills.isEmpty() -> {
+            skillsState.isLoadingSkills && skillsState.skills.isEmpty() -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
             }
 
             // Nessuna skill trovata
-            controlState.skills.isEmpty() -> {
+            skillsState.skills.isEmpty() -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
                         text  = "No skills found on Misty.\nTap Reload to try again.",
@@ -83,12 +83,12 @@ fun SkillsScreen(viewModel: MistyViewModel) {
                     contentPadding      = androidx.compose.foundation.layout.PaddingValues(vertical = 12.dp)
                 ) {
                     items(
-                        items = controlState.skills,
+                        items = skillsState.skills,
                         key   = { it.uniqueId }
                     ) { skill ->
                         SkillItem(
                             skill          = skill,
-                            runningSkillId = controlState.runningSkillId,
+                            runningSkillId = skillsState.runningSkillId,
                             onRun          = { viewModel.runSkill(skill.uniqueId) },
                             onStop         = { viewModel.cancelSkill(skill.uniqueId) }
                         )

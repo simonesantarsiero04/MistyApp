@@ -57,7 +57,7 @@ import androidx.compose.ui.unit.dp
 
 @Composable
 fun OtherScreen(viewModel: MistyViewModel) {
-    val controlState by viewModel.controlState.collectAsState()
+    val sensorState by viewModel.sensorState.collectAsState()
 
     Column(
         modifier = Modifier
@@ -76,9 +76,9 @@ fun OtherScreen(viewModel: MistyViewModel) {
             onHalt   = { viewModel.halt() }
         )
         LiveDataSection(
-            isConnected  = controlState.isConnectedToSensors,
-            bumpSensors  = controlState.bumpSensors,
-            touchSensors = controlState.touchSensors,
+            isConnected  = sensorState.isConnectedToSensors,
+            bumpSensors  = sensorState.bumpSensors,
+            touchSensors = sensorState.touchSensors,
             onConnect    = { viewModel.connectSensors() },
             onDisconnect = { viewModel.disconnectSensors() }
         )

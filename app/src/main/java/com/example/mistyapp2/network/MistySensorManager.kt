@@ -86,8 +86,7 @@ class MistySensorManager {
                     parseSensorMessage(text)?.let { trySend(it) }
                 }
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    trySend(SensorData.StreamError(t.message ?: "WebSocket error"))
-                    close()
+                    close(t)
                 }
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     close()

@@ -1,15 +1,15 @@
 ﻿package com.example.mistyapp2.repository
 
+import com.example.mistyapp2.MistyConstants
 import com.example.mistyapp2.bluetooth.*
 import com.example.mistyapp2.command.*
 import com.example.mistyapp2.model.*
 import com.example.mistyapp2.network.*
 import com.example.mistyapp2.ui.state.*
 
-// Pattern: Repository (architetturale) — implementazione concreta che orchestra
-// MistyRobotManager (BLE), MistyRestClient (REST) e MistySensorManager (WebSocket)
-
+import android.util.Log
 import com.google.gson.annotations.SerializedName
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
@@ -18,8 +18,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -30,16 +32,9 @@ class MistyRepositoryImpl(
     private val sensorManager: MistySensorManager = MistySensorManager()
 ) : MistyRepository {
 
-    // Creato lazily una volta scoperto l'IP via BLE in getIpAddress()
     private var restClient: MistyRestClient? = null
-    // Conserviamo l'IP per costruire gli URL WebSocket
     private var currentIp: String = ""
-    // Timestamp dell'ultimo stop dello stream; garantisce il cooldown minimo prima del riavvio
     @Volatile private var lastStreamStopTime: Long = 0L
-
-    // -------------------------------------------------------------------------
-    // Modelli privati per la deserializzazione Gson delle risposte REST di Misty
-    // -------------------------------------------------------------------------
 
     private data class SkillResponse(
         @SerializedName("name")        val name: String?,
@@ -51,26 +46,15 @@ class MistyRepositoryImpl(
         @SerializedName("chargePercent") val chargePercent: Float?
     )
 
-    private data class ImageResponse(
-        @SerializedName("name") val name: String?
-    )
-
     private data class DeviceInfoResponse(
         @SerializedName("robotVersion") val robotVersion: String?,
         @SerializedName("serialNumber") val serialNumber: String?
     )
 
     private data class TakePictureResponse(
-        @SerializedName("base64")       val base64: String?,
-        @SerializedName("contentType")  val contentType: String?,
-        @SerializedName("name")         val name: String?
-    )
-
-    private data class ActionResponse(
-        @SerializedName("id")       val id: String?,
-        @SerializedName("targetId") val targetId: String?,
-        @SerializedName("name")     val name: String?,
-        @SerializedName("label")    val label: String?
+        @SerializedName("base64")      val base64: String?,
+        @SerializedName("contentType") val contentType: String?,
+        @SerializedName("name")        val name: String?
     )
 
     // -------------------------------------------------------------------------
@@ -79,21 +63,46 @@ class MistyRepositoryImpl(
 
     override fun connect(address: String): Flow<MistyConnectionState> = callbackFlow {
         trySend(MistyConnectionState.Connecting)
-        mistyRobotManager.connetti(address) { connected ->
-            if (connected) {
+
+        var connected = false
+        for (attempt in 1..MistyConstants.BLE_CONNECT_MAX_ATTEMPTS) {
+            val success = try {
+                withTimeout(MistyConstants.BLE_CONNECT_TIMEOUT_MS) {
+                    suspendCancellableCoroutine { cont ->
+                        mistyRobotManager.connetti(address) { result ->
+                            if (cont.isActive) cont.resume(result)
+                        }
+                    }
+                }
+            } catch (e: TimeoutCancellationException) {
+                Log.w("MistyRepository", "Tentativo BLE $attempt/${MistyConstants.BLE_CONNECT_MAX_ATTEMPTS}: timeout")
+                false
+            }
+
+            if (success) {
+                connected = true
                 trySend(MistyConnectionState.BluetoothConnected)
-            } else {
-                trySend(MistyConnectionState.Disconnected)
-                close()
+                break
+            }
+
+            if (attempt < MistyConstants.BLE_CONNECT_MAX_ATTEMPTS) {
+                Log.d("MistyRepository", "Tentativo BLE $attempt/${MistyConstants.BLE_CONNECT_MAX_ATTEMPTS} fallito, riprovo...")
+                mistyRobotManager.disconnetti()
+                delay(MistyConstants.BLE_CONNECT_RETRY_DELAY_MS)
+                trySend(MistyConnectionState.Connecting)
             }
         }
-        // Cleanup: se il collector annulla la raccolta (es. activity distrutta),
-        // chiudiamo la connessione BLE per liberare le risorse GATT
+
+        if (!connected) {
+            trySend(MistyConnectionState.Disconnected)
+            close()
+        }
+
         awaitClose { mistyRobotManager.disconnetti() }
     }
 
     override suspend fun getIpAddress(): Result<Pair<String, String>> = try {
-        withTimeout(10_000L) {
+        withTimeout(MistyConstants.IP_REQUEST_TIMEOUT_MS) {
             suspendCancellableCoroutine { cont ->
                 mistyRobotManager.richiediIndirizzoIp { ip, network ->
                     if (ip != "0.0.0.0" && ip.isNotBlank()) {
@@ -107,7 +116,7 @@ class MistyRepositoryImpl(
             }
         }
     } catch (e: TimeoutCancellationException) {
-        Result.failure(Exception("Timeout: impossibile ottenere l'IP da Misty"))
+        Result.failure(Exception("Timeout: impossibile ottenere l''IP da Misty"))
     }
 
     override fun setIpAddress(ip: String) {
@@ -115,15 +124,14 @@ class MistyRepositoryImpl(
         restClient = MistyRestClient(ip)
     }
 
+    @OptIn(FlowPreview::class)
     override suspend fun getWifiNetworks(): Result<List<String>> = try {
-        // debounce(2s): restituisce la lista solo dopo 2 secondi dall'ultimo aggiornamento,
-        // replicando la logica di timer già presente in MistyRobotManager
-        val networks = withTimeout(15_000L) {
+        val networks = withTimeout(MistyConstants.WIFI_TIMEOUT_MS) {
             callbackFlow {
                 mistyRobotManager.richiediRetiWiFi { list -> trySend(list) }
                 awaitClose { }
             }
-            .debounce(2_000L)
+            .debounce(MistyConstants.BLE_CONNECT_RETRY_DELAY_MS)
             .first()
         }
         Result.success(networks)
@@ -134,7 +142,7 @@ class MistyRepositoryImpl(
     }
 
     override suspend fun connectToWifi(ssid: String, password: String): Result<Unit> = try {
-        withTimeout(15_000L) {
+        withTimeout(MistyConstants.WIFI_TIMEOUT_MS) {
             suspendCancellableCoroutine { cont ->
                 mistyRobotManager.connettiAWifi(ssid, password) { success ->
                     if (success) {
@@ -155,14 +163,15 @@ class MistyRepositoryImpl(
         currentIp  = ""
     }
 
-    // Rilascia il thread pool di OkHttp. Chiamato solo da onCleared() del ViewModel.
     override fun close() {
-        disconnect()
+        mistyRobotManager.close()
+        restClient = null
+        currentIp  = ""
         sensorManager.shutdown()
     }
 
     // -------------------------------------------------------------------------
-    // REST — ogni metodo controlla che restClient sia pronto (IP già scoperto)
+    // REST
     // -------------------------------------------------------------------------
 
     override suspend fun sendCommand(command: MistyCommand): Result<Unit> {
@@ -183,14 +192,6 @@ class MistyRepositoryImpl(
         }
     }
 
-    override suspend fun getImages(): Result<List<String>> {
-        val client = restClient
-            ?: return Result.failure(Exception("IP di Misty non ancora disponibile"))
-        return client.execute<Array<ImageResponse>>(GetImagesQuery).map { array ->
-            array.mapNotNull { it.name }
-        }
-    }
-
     override suspend fun getBatteryLevel(): Result<Float> {
         val client = restClient
             ?: return Result.failure(Exception("IP di Misty non ancora disponibile"))
@@ -203,23 +204,7 @@ class MistyRepositoryImpl(
         val client = restClient
             ?: return Result.failure(Exception("IP di Misty non ancora disponibile"))
         return client.execute<DeviceInfoResponse>(GetDeviceInfoQuery).map {
-            Pair(it.serialNumber ?: "—", it.robotVersion ?: "—")
-        }
-    }
-
-    override suspend fun takePictureBase64(fileName: String): Result<ByteArray> {
-        val client = restClient
-            ?: return Result.failure(Exception("IP di Misty non ancora disponibile"))
-        return client.execute<TakePictureResponse>(TakePictureBase64Query(fileName)).mapCatching { response ->
-            java.util.Base64.getDecoder().decode(response.base64 ?: "")
-        }
-    }
-
-    override suspend fun downloadImageBase64(fileName: String): Result<ByteArray> {
-        val client = restClient
-            ?: return Result.failure(Exception("IP di Misty non ancora disponibile"))
-        return client.execute<TakePictureResponse>(GetImageBase64Query(fileName)).mapCatching { response ->
-            java.util.Base64.getDecoder().decode(response.base64 ?: "")
+            Pair(it.serialNumber ?: "N/A", it.robotVersion ?: "N/A")
         }
     }
 
@@ -231,62 +216,41 @@ class MistyRepositoryImpl(
         }
     }
 
-    override suspend fun getActions(): Result<List<MistyAction>> {
-        val client = restClient
-            ?: return Result.failure(Exception("IP di Misty non ancora disponibile"))
-        return client.execute<Array<ActionResponse>>(GetActionsQuery).map { array ->
-            array.mapNotNull { r ->
-                val name = r.name ?: r.id ?: return@mapNotNull null
-                val label = r.label ?: name.split(" ").joinToString(" ") { w ->
-                    w.replaceFirstChar { it.uppercase() }
-                }
-                MistyAction(name = name, label = label)
-            }
-        }
-    }
-
     // -------------------------------------------------------------------------
-    // WebSocket — Flow freddi gestiti da MistySensorManager
+    // WebSocket
     // -------------------------------------------------------------------------
 
-    // Invia prima il POST /api/videostreaming/start, poi delega a MistySensorManager il WebSocket.
-    // Al termine della raccolta (cancellazione o errore) invia POST /api/videostreaming/stop.
     override fun startVideoStream(): Flow<VideoFrame> = channelFlow {
         val client = restClient ?: run {
             send(VideoFrame.StreamError("IP di Misty non ancora disponibile"))
             return@channelFlow
         }
 
-        // Cooldown: aspetta che siano trascorsi almeno 3s dall'ultimo stop prima di riavviare
-        val cooldownRemaining = 3_000L - (System.currentTimeMillis() - lastStreamStopTime)
+        val cooldownRemaining = MistyConstants.STREAM_COOLDOWN_MS - (System.currentTimeMillis() - lastStreamStopTime)
         if (cooldownRemaining > 0) delay(cooldownRemaining)
 
-        // Ferma un eventuale stream residuo prima di avviarne uno nuovo
         client.execute<Unit>(StopVideoStreamCommand)
-        delay(500L)
+        delay(MistyConstants.STREAM_START_DELAY_MS)
 
-        val startResult = client.execute<Boolean>(StartVideoStreamCommand(port = MistySensorManager.STREAM_PORT))
+        val startResult = client.execute<Boolean>(StartVideoStreamCommand(port = MistyConstants.STREAM_PORT))
         if (startResult.isFailure) {
             val errMsg = startResult.exceptionOrNull()?.message ?: ""
-            // HTTP 500 da Misty può indicare che lo stream è già attivo; in quel caso proviamo comunque
             if (!errMsg.contains("500")) {
                 send(VideoFrame.StreamError(errMsg.ifBlank { "Errore avvio stream" }))
                 return@channelFlow
             }
         }
-        val wsUrl = "ws://$currentIp:${MistySensorManager.STREAM_PORT}"
+        val wsUrl = "ws://$currentIp:${MistyConstants.STREAM_PORT}"
 
         try {
-            // Misty apre il server WebSocket in modo asincrono dopo la risposta HTTP.
-            // Fare polling sulla porta TCP ogni 500ms finché non è raggiungibile (max 15s).
             val portReady = withContext(Dispatchers.IO) {
-                val deadline = System.currentTimeMillis() + 15_000L
+                val deadline = System.currentTimeMillis() + MistyConstants.WIFI_TIMEOUT_MS
                 var open = false
                 while (!open && System.currentTimeMillis() < deadline) {
-                    delay(500L)
+                    delay(MistyConstants.STREAM_START_DELAY_MS)
                     open = try {
                         java.net.Socket().use { s ->
-                            s.connect(java.net.InetSocketAddress(currentIp, MistySensorManager.STREAM_PORT), 300)
+                            s.connect(java.net.InetSocketAddress(currentIp, MistyConstants.STREAM_PORT), 300)
                         }
                         true
                     } catch (e: Exception) { false }
@@ -295,13 +259,12 @@ class MistyRepositoryImpl(
             }
 
             if (!portReady) {
-                send(VideoFrame.StreamError("Porta $currentIp:${MistySensorManager.STREAM_PORT} non raggiungibile"))
+                send(VideoFrame.StreamError("Porta $currentIp:${MistyConstants.STREAM_PORT} non raggiungibile"))
                 return@channelFlow
             }
 
             sensorManager.openVideoWebSocket(wsUrl).collect { send(it) }
         } finally {
-            // NonCancellable garantisce l'esecuzione del REST stop anche durante la cancellazione
             withContext(NonCancellable) {
                 restClient?.execute<Unit>(StopVideoStreamCommand)
                 lastStreamStopTime = System.currentTimeMillis()
@@ -309,6 +272,15 @@ class MistyRepositoryImpl(
         }
     }
 
+    @OptIn(FlowPreview::class)
     override fun startSensorStream(): Flow<SensorData> =
         sensorManager.openSensorWebSocket(currentIp)
+            .retryWhen { _, attempt ->
+                if (attempt < MistyConstants.SENSOR_RECONNECT_MAX_ATTEMPTS) {
+                    Log.d("MistyRepository", "Sensori: connessione persa, tentativo ${attempt + 1}/${MistyConstants.SENSOR_RECONNECT_MAX_ATTEMPTS}")
+                    delay(MistyConstants.SENSOR_RECONNECT_BASE_DELAY_MS * (attempt + 1))
+                    true
+                } else false
+            }
+            .catch { e -> emit(SensorData.StreamError(e.message ?: "Connessione sensori persa")) }
 }

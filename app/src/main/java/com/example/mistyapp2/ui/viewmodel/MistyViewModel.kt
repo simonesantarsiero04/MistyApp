@@ -1,14 +1,13 @@
 ﻿package com.example.mistyapp2.ui.viewmodel
 
+import com.example.mistyapp2.MistyConstants
+import com.example.mistyapp2.toUserMessage
 import com.example.mistyapp2.bluetooth.*
 import com.example.mistyapp2.command.*
 import com.example.mistyapp2.model.*
 import com.example.mistyapp2.network.*
 import com.example.mistyapp2.repository.*
 import com.example.mistyapp2.ui.state.*
-
-// Pattern: Observer — espone StateFlow osservabili da MainActivity e ControlActivity
-// Pattern: Command — riceve oggetti MistyCommand e li delega al Repository
 
 import android.app.Application
 import android.content.ContentValues
@@ -17,15 +16,22 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.time.Duration.Companion.milliseconds
 
+@OptIn(FlowPreview::class)
 class MistyViewModel(application: Application) : AndroidViewModel(application) {
 
     private val mistyScanner: MistyScanner = AndroidMistyScanner(application)
@@ -33,36 +39,78 @@ class MistyViewModel(application: Application) : AndroidViewModel(application) {
         MistyRobotManager(AndroidMistyBluetoothConnection(application))
     )
 
-    // Job della coroutine di raccolta dello stream video; la cancellazione chiude il WebSocket
-    // e invia automaticamente POST /api/videostreaming/stop via il finally nel Repository.
     private var streamJob: Job? = null
-
-    // Job della coroutine di raccolta dei sensori; la cancellazione chiude il WebSocket /pubsub.
     private var sensorJob: Job? = null
 
-    // IP corrente esposto ai composable che ne hanno bisogno (es. DriveScreen per lo stream video)
+    private var wasStreamingBeforeBackground = false
+    private var wasSensorConnectedBeforeBackground = false
+
     private val _currentIp = MutableStateFlow("")
     val currentIp: StateFlow<String> = _currentIp.asStateFlow()
 
-    // Frame più recente ricevuto dallo stream video (ogni frame = un JPEG decodificato)
     private val _streamFrame = MutableStateFlow<android.graphics.Bitmap?>(null)
     val streamFrame: StateFlow<android.graphics.Bitmap?> = _streamFrame.asStateFlow()
 
     // -------------------------------------------------------------------------
-    // StateFlow pubblici
+    // StateFlow pubblici — uno per area di dominio
     // -------------------------------------------------------------------------
 
     private val _connectionState = MutableStateFlow<MistyConnectionState>(MistyConnectionState.Idle)
     val connectionState: StateFlow<MistyConnectionState> = _connectionState.asStateFlow()
 
-    private val _controlState = MutableStateFlow(MistyControlState())
-    val controlState: StateFlow<MistyControlState> = _controlState.asStateFlow()
+    private val _driveState = MutableStateFlow(MistyDriveState())
+    val driveState: StateFlow<MistyDriveState> = _driveState.asStateFlow()
+
+    private val _skillsState = MutableStateFlow(MistySkillsState())
+    val skillsState: StateFlow<MistySkillsState> = _skillsState.asStateFlow()
+
+    private val _sensorState = MutableStateFlow(MistySensorState())
+    val sensorState: StateFlow<MistySensorState> = _sensorState.asStateFlow()
+
+    private val _systemState = MutableStateFlow(MistySystemState())
+    val systemState: StateFlow<MistySystemState> = _systemState.asStateFlow()
+
+    private val _commandError = MutableStateFlow<String?>(null)
+    val commandError: StateFlow<String?> = _commandError.asStateFlow()
 
     private val _foundRobots = MutableStateFlow<List<MistyDevice>>(emptyList())
     val foundRobots: StateFlow<List<MistyDevice>> = _foundRobots.asStateFlow()
 
     private val _wifiNetworks = MutableStateFlow<List<String>>(emptyList())
     val wifiNetworks: StateFlow<List<String>> = _wifiNetworks.asStateFlow()
+
+    private val _driveInput = MutableSharedFlow<Pair<Float, Float>>(
+        extraBufferCapacity = 1,
+        onBufferOverflow    = BufferOverflow.DROP_OLDEST
+    )
+
+    init {
+        viewModelScope.launch {
+            _driveInput
+                .sample(MistyConstants.DRIVE_SAMPLE_INTERVAL_MS.milliseconds)
+                .collect { (linear, angular) ->
+                    repository.sendCommand(DriveCommand(linear, angular)).onFailure { e ->
+                        _commandError.value = e.toUserMessage()
+                    }
+                }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Lifecycle awareness — stop stream/sensors on background, resume on foreground
+    // -------------------------------------------------------------------------
+
+    fun onEnterBackground() {
+        wasStreamingBeforeBackground = _driveState.value.isCameraStreaming
+        wasSensorConnectedBeforeBackground = _sensorState.value.isConnectedToSensors
+        if (wasStreamingBeforeBackground) stopCameraStream()
+        if (wasSensorConnectedBeforeBackground) disconnectSensors()
+    }
+
+    fun onEnterForeground() {
+        if (wasStreamingBeforeBackground) startCameraStream()
+        if (wasSensorConnectedBeforeBackground) connectSensors()
+    }
 
     // -------------------------------------------------------------------------
     // Scansione BLE
@@ -111,10 +159,9 @@ class MistyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Attende 3s poi controlla ogni 5s, max maxAttempts volte
-    fun startIpPolling(maxAttempts: Int = 5) {
+    fun startIpPolling(maxAttempts: Int = MistyConstants.IP_POLLING_MAX_ATTEMPTS) {
         viewModelScope.launch {
-            delay(3_000L)
+            delay(MistyConstants.IP_POLLING_INITIAL_DELAY_MS)
             repeat(maxAttempts) { attempt ->
                 repository.getIpAddress().onSuccess { (ip, network) ->
                     if (ip != "0.0.0.0" && ip.isNotBlank()) {
@@ -122,11 +169,11 @@ class MistyViewModel(application: Application) : AndroidViewModel(application) {
                         return@launch
                     }
                 }
-                if (attempt < maxAttempts - 1) delay(5_000L)
+                if (attempt < maxAttempts - 1) delay(MistyConstants.IP_POLLING_INTERVAL_MS)
             }
             if (_connectionState.value !is MistyConnectionState.IpFound) {
                 _connectionState.value = MistyConnectionState.Error(
-                    "Timeout: Misty non si è connessa al Wi-Fi.\nControlla la password."
+                    "Timeout: Misty non si e' connessa al Wi-Fi.\nControlla la password."
                 )
             }
         }
@@ -158,7 +205,6 @@ class MistyViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Usato da ControlActivity: inizializza il REST client con l'IP passato via Intent
     fun setIpAddress(ip: String) {
         _currentIp.value = ip
         repository.setIpAddress(ip)
@@ -173,60 +219,61 @@ class MistyViewModel(application: Application) : AndroidViewModel(application) {
         _connectionState.value = MistyConnectionState.Idle
         _foundRobots.value = emptyList()
         _wifiNetworks.value = emptyList()
-        _controlState.update { it.copy(
-            isConnectedToSensors = false,
-            bumpSensors          = emptyMap(),
-            touchSensors         = emptyMap(),
-            isCameraStreaming     = false,
-            videoStreamUrl       = "",
-            isFlashlightOn       = false,
-            runningSkillId       = null
-        ) }
+        _driveState.value = MistyDriveState()
+        _skillsState.update { it.copy(runningSkillId = null) }
+        _sensorState.value = MistySensorState()
     }
 
     // -------------------------------------------------------------------------
-    // Stream video — delegato al Repository tramite Flow
+    // Stream video
     // -------------------------------------------------------------------------
 
     fun startCameraStream() {
         streamJob?.cancel()
         streamJob = viewModelScope.launch {
-            _controlState.update { it.copy(isCameraStreaming = true) }
-            repository.startVideoStream().collect { frame ->
-                when (frame) {
-                    is VideoFrame.Frame -> _streamFrame.value = frame.bitmap
-                    is VideoFrame.StreamError -> {
-                        _controlState.update { it.copy(
-                            isCameraStreaming = false,
-                            commandError      = "Stream error: ${frame.message}"
-                        ) }
-                        _streamFrame.value = null
+            _driveState.update { it.copy(isCameraStreaming = true) }
+            repository.startVideoStream()
+                .conflate()
+                .collect { frame ->
+                    when (frame) {
+                        is VideoFrame.Frame -> _streamFrame.value = frame.bitmap
+                        is VideoFrame.StreamError -> {
+                            _driveState.update { it.copy(isCameraStreaming = false) }
+                            _commandError.value = "Stream error: ${frame.message}"
+                            _streamFrame.value = null
+                        }
                     }
                 }
-            }
-            // Il Flow si è chiuso normalmente (Misty ha chiuso il WebSocket)
-            _controlState.update { it.copy(isCameraStreaming = false) }
+            _driveState.update { it.copy(isCameraStreaming = false) }
             _streamFrame.value = null
         }
     }
 
     fun stopCameraStream() {
-        // La cancellazione di streamJob innesca awaitClose nel MistySensorManager
-        // e il blocco finally nel Repository che invia POST /api/videostreaming/stop
         streamJob?.cancel()
         streamJob = null
         _streamFrame.value = null
-        _controlState.update { it.copy(isCameraStreaming = false) }
+        _driveState.update { it.copy(isCameraStreaming = false) }
     }
 
     // -------------------------------------------------------------------------
-    // Comandi REST — ogni metodo crea un Command e lo invia via Repository
+    // Comandi REST
     // -------------------------------------------------------------------------
 
-    fun drive(linearVelocity: Float, angularVelocity: Float) =
-        sendCommand(DriveCommand(linearVelocity, angularVelocity))
+    fun drive(linearVelocity: Float, angularVelocity: Float) {
+        _driveInput.tryEmit(Pair(linearVelocity, angularVelocity))
+    }
 
-    fun stop() = sendCommand(StopCommand)
+    fun stop() {
+        viewModelScope.launch {
+            for (attempt in 1..MistyConstants.STOP_RETRY_MAX_ATTEMPTS) {
+                val result = repository.sendCommand(StopCommand)
+                if (result.isSuccess) return@launch
+                delay(MistyConstants.STOP_RETRY_DELAY_MS)
+            }
+            _commandError.value = "Stop command failed"
+        }
+    }
 
     fun moveHead(pitch: Float, roll: Float, yaw: Float, velocity: Int = 70) =
         sendCommand(MoveHeadCommand(pitch, roll, yaw, velocity))
@@ -242,27 +289,28 @@ class MistyViewModel(application: Application) : AndroidViewModel(application) {
 
     fun runSkill(skillId: String) {
         viewModelScope.launch {
-            _controlState.update { it.copy(runningSkillId = skillId) }
+            _skillsState.update { it.copy(runningSkillId = skillId) }
             repository.sendCommand(RunSkillCommand(skillId)).onFailure { e ->
-                _controlState.update { it.copy(runningSkillId = null, commandError = e.message) }
+                _skillsState.update { it.copy(runningSkillId = null) }
+                _commandError.value = e.toUserMessage()
             }
         }
     }
 
     fun cancelSkill(skillId: String) {
         viewModelScope.launch {
-            _controlState.update { it.copy(runningSkillId = null) }
+            _skillsState.update { it.copy(runningSkillId = null) }
             repository.sendCommand(CancelSkillCommand(skillId)).onFailure { e ->
-                _controlState.update { it.copy(commandError = e.message) }
+                _commandError.value = e.toUserMessage()
             }
         }
     }
 
     fun cancelAllSkills() {
         viewModelScope.launch {
-            _controlState.update { it.copy(runningSkillId = null) }
+            _skillsState.update { it.copy(runningSkillId = null) }
             repository.sendCommand(CancelAllSkillsCommand).onFailure { e ->
-                _controlState.update { it.copy(commandError = e.message) }
+                _commandError.value = e.toUserMessage()
             }
         }
     }
@@ -272,15 +320,10 @@ class MistyViewModel(application: Application) : AndroidViewModel(application) {
 
     fun playAudio(fileName: String) = sendCommand(PlayAudioCommand(fileName))
 
-    fun takePicture(fileName: String, displayOnScreen: Boolean = false) =
-        sendCommand(TakePictureCommand(fileName, displayOnScreen))
-
-    // Sequenza completa: display â†’ delay â†’ shutter â†’ foto â†’ restore display.
-    // Centralizzata nel ViewModel per tenere il timing fuori dalla UI.
     fun takePictureSequence(onResult: (bytes: ByteArray?, error: String?) -> Unit) {
         viewModelScope.launch {
             repository.sendCommand(ChangeDisplayCommand("e_SystemCamera.jpg"))
-            delay(1_200L)
+            delay(MistyConstants.CAMERA_SHUTTER_DELAY_MS)
             repository.sendCommand(PlayAudioCommand("s_SystemCameraShutter.wav"))
             repository.takeRGBPhoto("misty_capture").fold(
                 onSuccess = { bytes ->
@@ -289,7 +332,7 @@ class MistyViewModel(application: Application) : AndroidViewModel(application) {
                 },
                 onFailure = { e ->
                     repository.sendCommand(RunActionCommand("joy"))
-                    onResult(null, e.message ?: "Errore scatto foto")
+                    onResult(null, e.toUserMessage())
                 }
             )
             repository.sendCommand(ChangeDisplayCommand("e_joy.jpg"))
@@ -298,17 +341,17 @@ class MistyViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setFlashlight(on: Boolean) {
         sendCommand(SetFlashlightCommand(on))
-        _controlState.update { it.copy(isFlashlightOn = on) }
+        _driveState.update { it.copy(isFlashlightOn = on) }
     }
 
-    fun reboot()                           = sendCommand(RebootCommand)
-    fun halt()                             = sendCommand(HaltCommand)
+    fun reboot()                              = sendCommand(RebootCommand)
+    fun halt()                                = sendCommand(HaltCommand)
     fun disconnectFromWifi(networkId: String) = sendCommand(DisconnectWifiCommand(networkId))
 
     private fun sendCommand(command: MistyCommand) {
         viewModelScope.launch {
             repository.sendCommand(command).onFailure { e ->
-                _controlState.update { it.copy(commandError = e.message) }
+                _commandError.value = e.toUserMessage()
             }
         }
     }
@@ -319,27 +362,15 @@ class MistyViewModel(application: Application) : AndroidViewModel(application) {
 
     fun loadSkills() {
         viewModelScope.launch {
-            _controlState.update { it.copy(isLoadingSkills = true, commandError = null) }
+            _skillsState.update { it.copy(isLoadingSkills = true) }
+            _commandError.value = null
             repository.getSkills().fold(
                 onSuccess = { skills ->
-                    _controlState.update { it.copy(skills = skills, isLoadingSkills = false) }
+                    _skillsState.update { it.copy(skills = skills, isLoadingSkills = false) }
                 },
                 onFailure = { e ->
-                    _controlState.update { it.copy(isLoadingSkills = false, commandError = e.message) }
-                }
-            )
-        }
-    }
-
-    fun loadImages() {
-        viewModelScope.launch {
-            _controlState.update { it.copy(isLoadingImages = true, commandError = null) }
-            repository.getImages().fold(
-                onSuccess = { images ->
-                    _controlState.update { it.copy(images = images, isLoadingImages = false) }
-                },
-                onFailure = { e ->
-                    _controlState.update { it.copy(isLoadingImages = false, commandError = e.message) }
+                    _skillsState.update { it.copy(isLoadingSkills = false) }
+                    _commandError.value = e.toUserMessage()
                 }
             )
         }
@@ -349,9 +380,9 @@ class MistyViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.getBatteryLevel().fold(
                 onSuccess = { level ->
-                    _controlState.update { it.copy(batteryLevel = level) }
+                    _systemState.update { it.copy(batteryLevel = level) }
                 },
-                onFailure = { /* errori batteria non critici */ }
+                onFailure = { /* battery errors are non-critical */ }
             )
         }
     }
@@ -360,16 +391,13 @@ class MistyViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.getDeviceInfo().fold(
                 onSuccess = { (serial, version) ->
-                    _controlState.update { it.copy(serialNumber = serial, robotVersion = version) }
+                    _systemState.update { it.copy(serialNumber = serial, robotVersion = version) }
                 },
-                onFailure = { /* info dispositivo non critica */ }
+                onFailure = { /* device info is non-critical */ }
             )
         }
     }
 
-    // Riporta lo stato a WifiSetupRequired per far ripartire la selezione WiFi in MainActivity.
-    // Resetta anche wifiNetworks: se le reti erano già state caricate, StateFlow non emetterebbe
-    // di nuovo lo stesso valore, impedendo la comparsa della lista.
     fun showWifiSetup() {
         _wifiNetworks.value = emptyList()
         _connectionState.value = MistyConnectionState.WifiSetupRequired
@@ -383,57 +411,6 @@ class MistyViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val saved = withContext(Dispatchers.IO) { saveImageToGallery(fileName, bytes) }
             onResult(saved, if (saved) "Saved to Pictures/MistyApp" else "Failed to save to gallery")
-        }
-    }
-
-    fun takePictureAndSave(fileName: String, onResult: (success: Boolean, message: String) -> Unit) {
-        viewModelScope.launch {
-            repository.takePictureBase64(fileName).fold(
-                onSuccess = { bytes ->
-                    val saved = withContext(Dispatchers.IO) { saveImageToGallery(fileName, bytes) }
-                    onResult(saved, if (saved) "Saved to Pictures/MistyApp" else "Failed to save to gallery")
-                },
-                onFailure = { e ->
-                    onResult(false, e.message ?: "Error taking photo")
-                }
-            )
-        }
-    }
-
-    fun downloadImageToGallery(fileName: String, onResult: (success: Boolean, message: String) -> Unit) {
-        viewModelScope.launch {
-            repository.downloadImageBase64(fileName).fold(
-                onSuccess = { bytes ->
-                    val saved = withContext(Dispatchers.IO) { saveImageToGallery(fileName, bytes) }
-                    onResult(saved, if (saved) "Downloaded" else "Failed to save to gallery")
-                },
-                onFailure = { e ->
-                    onResult(false, e.message ?: "Error downloading photo")
-                }
-            )
-        }
-    }
-
-    fun takeRGBPhoto(fileName: String, onResult: (ByteArray?, String?) -> Unit) {
-        viewModelScope.launch {
-            repository.takeRGBPhoto(fileName).fold(
-                onSuccess = { bytes -> onResult(bytes, null) },
-                onFailure = { e -> onResult(null, e.message ?: "Error taking photo") }
-            )
-        }
-    }
-
-    fun loadActions() {
-        viewModelScope.launch {
-            _controlState.update { it.copy(isLoadingActions = true) }
-            repository.getActions().fold(
-                onSuccess = { actions ->
-                    _controlState.update { it.copy(actions = actions, isLoadingActions = false) }
-                },
-                onFailure = { e ->
-                    _controlState.update { it.copy(isLoadingActions = false, commandError = e.message) }
-                }
-            )
         }
     }
 
@@ -461,50 +438,44 @@ class MistyViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -------------------------------------------------------------------------
-    // Sensori live — delegati al Repository tramite Flow
+    // Sensori live
     // -------------------------------------------------------------------------
 
     fun connectSensors() {
         if (_currentIp.value.isBlank()) return
         sensorJob?.cancel()
         sensorJob = viewModelScope.launch {
-            _controlState.update { it.copy(isConnectedToSensors = true) }
+            _sensorState.update { it.copy(isConnectedToSensors = true) }
             repository.startSensorStream().collect { data ->
                 when (data) {
-                    is SensorData.BumpEvent -> _controlState.update { s ->
+                    is SensorData.BumpEvent -> _sensorState.update { s ->
                         s.copy(bumpSensors = s.bumpSensors + (data.sensorId to data.isContacted))
                     }
-                    is SensorData.TouchEvent -> _controlState.update { s ->
+                    is SensorData.TouchEvent -> _sensorState.update { s ->
                         s.copy(touchSensors = s.touchSensors + (data.sensorPosition to data.isContacted))
                     }
                     is SensorData.StreamError -> {
-                        _controlState.update { it.copy(isConnectedToSensors = false) }
+                        _sensorState.update { it.copy(isConnectedToSensors = false) }
                     }
                 }
             }
-            // Flow terminato normalmente (WebSocket chiuso dal server)
-            _controlState.update { it.copy(isConnectedToSensors = false) }
+            _sensorState.update { it.copy(isConnectedToSensors = false) }
         }
     }
 
     fun disconnectSensors() {
         sensorJob?.cancel()
         sensorJob = null
-        _controlState.update { it.copy(
-            isConnectedToSensors = false,
-            bumpSensors          = emptyMap(),
-            touchSensors         = emptyMap()
-        ) }
+        _sensorState.value = MistySensorState()
     }
 
-    fun clearCommandError() = _controlState.update { it.copy(commandError = null) }
+    fun clearCommandError() { _commandError.value = null }
 
     override fun onCleared() {
         super.onCleared()
         mistyScanner.stopScanning()
         streamJob?.cancel()
         sensorJob?.cancel()
-        // close() chiama disconnect() + sensorManager.shutdown() (rilascia il thread pool OkHttp)
         repository.close()
     }
 }

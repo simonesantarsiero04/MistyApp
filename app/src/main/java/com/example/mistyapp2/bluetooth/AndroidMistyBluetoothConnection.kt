@@ -5,14 +5,16 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.example.mistyapp2.MistyConstants
+import kotlinx.coroutines.delay
 import java.util.UUID
-import android.bluetooth.BluetoothGattDescriptor
 
 @SuppressLint("MissingPermission")
 class AndroidMistyBluetoothConnection(private val context: Context) : MistyBluetoothConnection {
@@ -43,8 +45,8 @@ class AndroidMistyBluetoothConnection(private val context: Context) : MistyBluet
 
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
-                    Log.d("BluetoothConnection", "GATT Connesso! Richiedo MTU espanso a 512 byte...")
-                    gatt.requestMtu(512)
+                    Log.d("BluetoothConnection", "GATT Connesso! Richiedo MTU espanso a ${MistyConstants.BLE_MTU_SIZE} byte...")
+                    gatt.requestMtu(MistyConstants.BLE_MTU_SIZE)
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     onConnectionStateChange(false)
                     gatt.close()
@@ -90,7 +92,7 @@ class AndroidMistyBluetoothConnection(private val context: Context) : MistyBluet
                 if (status == BluetoothGatt.GATT_SUCCESS) {
                     if (!isPolling) {
                         isPolling = true
-                        handler.postDelayed({ leggidati(gatt) }, 250)
+                        handler.postDelayed({ leggidati(gatt) }, MistyConstants.BLE_POLL_DELAY_MS)
                     }
                 }
             }
@@ -100,28 +102,28 @@ class AndroidMistyBluetoothConnection(private val context: Context) : MistyBluet
                 if (status == BluetoothGatt.GATT_SUCCESS && characteristic.uuid == READ_CHAR_UUID) {
                     elaboraLettura(value, gatt)
                 } else {
-                    if (isPolling) handler.postDelayed({ leggidati(gatt) }, 250)
+                    if (isPolling) handler.postDelayed({ leggidati(gatt) }, MistyConstants.BLE_POLL_DELAY_MS)
                 }
             }
         })
     }
 
-    override fun inviaComando(comando: ByteArray) {
+    override suspend fun inviaComando(comando: ByteArray) {
         val gatt   = bluetoothGatt       ?: return
         val wChar  = writeCharacteristic ?: return
 
         var pacchettoInviato = false
         var tentativi = 0
         var timeout = 0
-        while (writePending && timeout < 100) {
-            Thread.sleep(50)
+        while (writePending && timeout < MistyConstants.BLE_WRITE_WAIT_ITERATIONS) {
+            delay(MistyConstants.BLE_WRITE_WAIT_MS)
             timeout++
         }
 
         writePending = true
 
         // Tentiamo di inviare. Se il buffer di Android è pieno, insistiamo
-        while (!pacchettoInviato && tentativi < 6) {
+        while (!pacchettoInviato && tentativi < MistyConstants.BLE_WRITE_MAX_RETRIES) {
 
             val risultato = gatt.writeCharacteristic(
                 wChar,
@@ -134,7 +136,7 @@ class AndroidMistyBluetoothConnection(private val context: Context) : MistyBluet
 
             if (!pacchettoInviato) {
                 Log.w("BluetoothConnection", "Traffico Bluetooth! Buffer pieno, riprovo...")
-                Thread.sleep(50) // Wait for queue to empty
+                delay(MistyConstants.BLE_WRITE_WAIT_MS)
                 tentativi++
             } else {
                 Log.d("BluetoothConnection", "Pacchetto accettato dalla coda Bluetooth.")
@@ -152,14 +154,14 @@ class AndroidMistyBluetoothConnection(private val context: Context) : MistyBluet
             @Suppress("DEPRECATION")
             val success = gatt.readCharacteristic(readCharacteristic)
             if (!success) {
-                if (isPolling) handler.postDelayed({ leggidati(gatt) }, 250)
+                if (isPolling) handler.postDelayed({ leggidati(gatt) }, MistyConstants.BLE_POLL_DELAY_MS)
             }
         }
     }
 
     private fun elaboraLettura(dati: ByteArray, gatt: BluetoothGatt) {
         if (dati.isEmpty() || dati.size < 3) {
-            if (isPolling) handler.postDelayed({ leggidati(gatt) }, 250)
+            if (isPolling) handler.postDelayed({ leggidati(gatt) }, MistyConstants.BLE_POLL_DELAY_MS)
             return
         }
 
@@ -175,12 +177,12 @@ class AndroidMistyBluetoothConnection(private val context: Context) : MistyBluet
                     onMessageReceivedCallback?.invoke(commandId, byteArrayOf(0, 0, 0, 0))
                     isPolling = false
                 } else {
-                    if (isPolling) handler.postDelayed({ leggidati(gatt) }, 250)
+                    if (isPolling) handler.postDelayed({ leggidati(gatt) }, MistyConstants.BLE_POLL_DELAY_MS)
                 }
             }
             1 -> { // Metadata
                 bufferDatiRicevuti = ByteArray(0)
-                if (isPolling) handler.postDelayed({ leggidati(gatt) }, 250)
+                if (isPolling) handler.postDelayed({ leggidati(gatt) }, MistyConstants.BLE_POLL_DELAY_MS)
             }
             2 -> { // Data
                 bufferDatiRicevuti += dati.copyOfRange(3, dati.size)
@@ -190,7 +192,7 @@ class AndroidMistyBluetoothConnection(private val context: Context) : MistyBluet
                     bufferDatiRicevuti = ByteArray(0)
                     isPolling = false
                 } else {
-                    if (isPolling) handler.postDelayed({ leggidati(gatt) }, 250)
+                    if (isPolling) handler.postDelayed({ leggidati(gatt) }, MistyConstants.BLE_POLL_DELAY_MS)
                 }
             }
             3 -> { // End
@@ -202,10 +204,10 @@ class AndroidMistyBluetoothConnection(private val context: Context) : MistyBluet
                 if (commandId == 1 || commandId == 8) {
                     isPolling = false
                 } else {
-                    if (isPolling) handler.postDelayed({ leggidati(gatt) }, 250)
+                    if (isPolling) handler.postDelayed({ leggidati(gatt) }, MistyConstants.BLE_POLL_DELAY_MS)
                 }
             }
-            else -> if (isPolling) handler.postDelayed({ leggidati(gatt) }, 250)
+            else -> if (isPolling) handler.postDelayed({ leggidati(gatt) }, MistyConstants.BLE_POLL_DELAY_MS)
         }
     }
 

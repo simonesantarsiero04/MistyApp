@@ -66,7 +66,8 @@ import kotlin.math.roundToInt
 // Schermata Drive: video feed + joystick + stop + speed + flashlight
 @Composable
 fun DriveScreen(viewModel: MistyViewModel) {
-    val controlState    by viewModel.controlState.collectAsState()
+    val driveState      by viewModel.driveState.collectAsState()
+    val commandError    by viewModel.commandError.collectAsState()
     val streamFrame     by viewModel.streamFrame.collectAsState()
     var speedMultiplier by remember { mutableFloatStateOf(0.7f) }
     var showSpeedOptions by remember { mutableStateOf(false) }
@@ -78,9 +79,9 @@ fun DriveScreen(viewModel: MistyViewModel) {
     ) {
         // Area video
         CameraView(
-            isStreaming  = controlState.isCameraStreaming,
+            isStreaming  = driveState.isCameraStreaming,
             frame        = streamFrame,
-            streamError  = controlState.commandError?.takeIf { it.startsWith("Stream error") },
+            streamError  = commandError?.takeIf { it.startsWith("Stream error") },
             modifier     = Modifier
                 .fillMaxWidth()
                 .weight(1f)
@@ -102,38 +103,38 @@ fun DriveScreen(viewModel: MistyViewModel) {
                     // Toggle camera stream
                     FilledTonalButton(
                         onClick  = {
-                            if (controlState.isCameraStreaming) viewModel.stopCameraStream()
+                            if (driveState.isCameraStreaming) viewModel.stopCameraStream()
                             else viewModel.startCameraStream()
                         },
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(
-                            imageVector        = if (controlState.isCameraStreaming) Icons.Default.Videocam else Icons.Default.VideocamOff,
+                            imageVector        = if (driveState.isCameraStreaming) Icons.Default.Videocam else Icons.Default.VideocamOff,
                             contentDescription = null,
                             modifier           = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text(if (controlState.isCameraStreaming) "Camera On" else "Camera Off",
+                        Text(if (driveState.isCameraStreaming) "Camera On" else "Camera Off",
                             style = MaterialTheme.typography.labelMedium)
                     }
 
                     // Toggle flashlight
                     FilledTonalButton(
-                        onClick  = { viewModel.setFlashlight(!controlState.isFlashlightOn) },
+                        onClick  = { viewModel.setFlashlight(!driveState.isFlashlightOn) },
                         modifier = Modifier.weight(1f),
-                        colors   = if (controlState.isFlashlightOn)
+                        colors   = if (driveState.isFlashlightOn)
                             ButtonDefaults.filledTonalButtonColors(
                                 containerColor = MaterialTheme.colorScheme.primaryContainer
                             )
                         else ButtonDefaults.filledTonalButtonColors()
                     ) {
                         Icon(
-                            imageVector        = if (controlState.isFlashlightOn) Icons.Default.FlashOn else Icons.Default.FlashOff,
+                            imageVector        = if (driveState.isFlashlightOn) Icons.Default.FlashOn else Icons.Default.FlashOff,
                             contentDescription = null,
                             modifier           = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text(if (controlState.isFlashlightOn) "Light On" else "Light Off",
+                        Text(if (driveState.isFlashlightOn) "Light On" else "Light Off",
                             style = MaterialTheme.typography.labelMedium)
                     }
 

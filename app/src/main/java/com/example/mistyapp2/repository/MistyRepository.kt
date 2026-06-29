@@ -1,7 +1,6 @@
-﻿package com.example.mistyapp2.repository
+package com.example.mistyapp2.repository
 
 import com.example.mistyapp2.command.MistyCommand
-import com.example.mistyapp2.model.MistyAction
 import com.example.mistyapp2.model.MistySkill
 import com.example.mistyapp2.network.SensorData
 import com.example.mistyapp2.network.VideoFrame
@@ -16,7 +15,7 @@ interface MistyRepository {
 
     // --- BLE ---
 
-    // Restituisce un Flow freddo: emette Connecting â†’ BluetoothConnected oppure Disconnected
+    // Restituisce un Flow freddo: emette Connecting → BluetoothConnected oppure Disconnected
     fun connect(address: String): Flow<MistyConnectionState>
 
     // Invia il comando BLE di richiesta IP.
@@ -38,18 +37,11 @@ interface MistyRepository {
 
     suspend fun sendCommand(command: MistyCommand): Result<Unit>
     suspend fun getSkills(): Result<List<MistySkill>>
-    suspend fun getImages(): Result<List<String>>
     suspend fun getBatteryLevel(): Result<Float>
     // Restituisce Pair(serialNumber, robotVersion)
     suspend fun getDeviceInfo(): Result<Pair<String, String>>
-    // Scatta foto e restituisce i byte JPEG (decodificati dal Base64 della risposta)
-    suspend fun takePictureBase64(fileName: String): Result<ByteArray>
-    // Scarica un'immagine esistente da Misty come byte JPEG
-    suspend fun downloadImageBase64(fileName: String): Result<ByteArray>
     // Scatta foto RGB con la camera di Misty e restituisce i byte JPEG
     suspend fun takeRGBPhoto(fileName: String): Result<ByteArray>
-    // Recupera le azioni predefinite di Misty
-    suspend fun getActions(): Result<List<MistyAction>>
 
     // --- WebSocket (Flow freddi: la cancellazione della raccolta chiude la connessione) ---
 
@@ -61,7 +53,7 @@ interface MistyRepository {
     // Annullare la raccolta chiude il WebSocket.
     fun startSensorStream(): Flow<SensorData>
 
-    // Rilascia tutte le risorse non-BLE (OkHttpClient thread pool).
+    // Rilascia tutte le risorse (OkHttpClient thread pool, BLE scopes).
     // Chiamato solo da MistyViewModel.onCleared() — non usato per disconnessioni normali.
     fun close()
 }

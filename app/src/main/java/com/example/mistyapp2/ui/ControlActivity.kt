@@ -9,6 +9,7 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.lifecycle.ViewModelProvider
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -89,10 +90,14 @@ class ControlActivity : ComponentActivity() {
         const val EXTRA_NETWORK = "extra_network"
     }
 
+    private lateinit var controlViewModel: MistyViewModel
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val ip      = intent.getStringExtra(EXTRA_IP)      ?: ""
         val network = intent.getStringExtra(EXTRA_NETWORK) ?: ""
+
+        controlViewModel = ViewModelProvider(this)[MistyViewModel::class.java]
 
         setContent {
             val vm: MistyViewModel = viewModel()
@@ -101,6 +106,16 @@ class ControlActivity : ComponentActivity() {
                 ControlRoot(ip = ip, network = network, viewModel = vm)
             }
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        controlViewModel.onEnterBackground()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        controlViewModel.onEnterForeground()
     }
 }
 
@@ -114,15 +129,15 @@ private fun ControlRoot(ip: String, network: String, viewModel: MistyViewModel) 
     var showOptions       by remember { mutableStateOf(false) }
     val context           = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
-    val controlState      by viewModel.controlState.collectAsState()
+    val commandError      by viewModel.commandError.collectAsState()
 
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute   = backStackEntry?.destination?.route
 
     // Mostra gli errori REST/stream come Snackbar temporanea.
     // Resetta commandError dopo la visualizzazione per non mostrare lo stesso errore di nuovo.
-    LaunchedEffect(controlState.commandError) {
-        val error = controlState.commandError ?: return@LaunchedEffect
+    LaunchedEffect(commandError) {
+        val error = commandError ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(message = error, duration = SnackbarDuration.Short)
         viewModel.clearCommandError()
     }
@@ -258,17 +273,17 @@ private fun OptionsOverlay(
     onDisconnectWifi: () -> Unit,
     onSwitchMisty   : () -> Unit
 ) {
-    val controlState by viewModel.controlState.collectAsState()
+    val systemState by viewModel.systemState.collectAsState()
     LaunchedEffect(Unit) {
         viewModel.loadBattery()
         viewModel.loadDeviceInfo()
     }
 
-    val batteryPct   = (controlState.batteryLevel * 100).roundToInt()
+    val batteryPct   = (systemState.batteryLevel * 100).roundToInt()
     val batteryColor = when {
-        controlState.batteryLevel < 0.2f -> MaterialTheme.colorScheme.error
-        controlState.batteryLevel < 0.5f -> Color(0xFFF57F17)
-        else                             -> Color(0xFF2E7D32)
+        systemState.batteryLevel < 0.2f -> MaterialTheme.colorScheme.error
+        systemState.batteryLevel < 0.5f -> Color(0xFFF57F17)
+        else                            -> Color(0xFF2E7D32)
     }
 
     Box(
@@ -309,9 +324,9 @@ private fun OptionsOverlay(
 
                     OptionsInfoCard(icon = Icons.Default.Wifi,        label = "Network",       value = network.ifBlank { "—" })
                     Spacer(modifier = Modifier.height(6.dp))
-                    OptionsInfoCard(icon = Icons.Default.Info,        label = "Serial Number", value = controlState.serialNumber.ifBlank { "—" })
+                    OptionsInfoCard(icon = Icons.Default.Info,        label = "Serial Number", value = systemState.serialNumber.ifBlank { "—" })
                     Spacer(modifier = Modifier.height(6.dp))
-                    OptionsInfoCard(icon = Icons.Default.Settings,    label = "Robot Version", value = controlState.robotVersion.ifBlank { "—" })
+                    OptionsInfoCard(icon = Icons.Default.Settings,    label = "Robot Version", value = systemState.robotVersion.ifBlank { "—" })
                     Spacer(modifier = Modifier.height(6.dp))
                     OptionsInfoCard(
                         icon  = Icons.Default.BatteryFull,
@@ -319,7 +334,7 @@ private fun OptionsOverlay(
                         value = "$batteryPct%",
                         extra = {
                             LinearProgressIndicator(
-                                progress   = { controlState.batteryLevel },
+                                progress   = { systemState.batteryLevel },
                                 modifier   = Modifier.fillMaxWidth().height(6.dp).padding(top = 4.dp),
                                 color      = batteryColor,
                                 trackColor = MaterialTheme.colorScheme.surfaceVariant

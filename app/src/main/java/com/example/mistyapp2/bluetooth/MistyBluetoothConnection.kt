@@ -6,6 +6,6 @@ interface MistyBluetoothConnection {
         onConnectionStateChange: (Boolean) -> Unit,
         onMessageReceived: (Int, ByteArray) -> Unit // (ID Comando, Dati Uniti)
     )
-    fun inviaComando(comando: ByteArray)
+    suspend fun inviaComando(comando: ByteArray)
     fun disconnect()
 }

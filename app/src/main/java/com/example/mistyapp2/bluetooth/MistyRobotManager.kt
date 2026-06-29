@@ -1,18 +1,21 @@
-﻿package com.example.mistyapp2.bluetooth
+package com.example.mistyapp2.bluetooth
 
-import android.os.Handler
-import android.os.Looper
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 class MistyRobotManager(private val bluetoothConnection: MistyBluetoothConnection) {
 
     private val commandSender = MistyCommandSender(bluetoothConnection)
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
     private var onIpFoundCallback: ((String, String) -> Unit)? = null
     private var onWifiListReceivedCallback: ((List<String>) -> Unit)? = null
     private var onWifiConnectionResultCallback: ((Boolean) -> Unit)? = null
     private val retiWiFiTrovate = mutableListOf<String>()
-    private val wifiTimerHandler = Handler(Looper.getMainLooper())
-    private var wifiTimerRunnable: Runnable? = null
 
     fun connetti(deviceAddress: String, onConnectionStateChange: (Boolean) -> Unit) {
         bluetoothConnection.connect(
@@ -27,15 +30,14 @@ class MistyRobotManager(private val bluetoothConnection: MistyBluetoothConnectio
     fun richiediIndirizzoIp(onIpFound: (String, String) -> Unit) {
         this.onIpFoundCallback = onIpFound
         val comando = byteArrayOf(0x00, 0x01, 0x00)
-        bluetoothConnection.inviaComando(comando)
+        scope.launch { bluetoothConnection.inviaComando(comando) }
     }
 
     fun richiediRetiWiFi(onWifiListReceived: (List<String>) -> Unit) {
         this.onWifiListReceivedCallback = onWifiListReceived
         retiWiFiTrovate.clear()
-
         val comando = byteArrayOf(0x00, 0x09, 0x00)
-        bluetoothConnection.inviaComando(comando)
+        scope.launch { bluetoothConnection.inviaComando(comando) }
     }
 
     private fun gestisciRisposta(commandId: Int, payload: ByteArray) {
@@ -49,7 +51,6 @@ class MistyRobotManager(private val bluetoothConnection: MistyBluetoothConnectio
                     }
                     onIpFoundCallback?.invoke(ip, rete)
                 } else {
-                    // Dobbiamo COMUNQUE avvisare la MainActivity per far scattare il prossimo tentativo.
                     onIpFoundCallback?.invoke("0.0.0.0", "Nessuna Rete")
                 }
             }
@@ -61,15 +62,10 @@ class MistyRobotManager(private val bluetoothConnection: MistyBluetoothConnectio
             9 -> {
                 if (payload.size > 2) {
                     val nomeRete = String(payload.copyOfRange(2, payload.size), Charsets.UTF_8)
-
                     if (nomeRete.isNotBlank() && !retiWiFiTrovate.contains(nomeRete)) {
                         retiWiFiTrovate.add(nomeRete)
                         onWifiListReceivedCallback?.invoke(retiWiFiTrovate.toList())
                     }
-
-                    wifiTimerRunnable?.let { wifiTimerHandler.removeCallbacks(it) }
-                    wifiTimerRunnable = Runnable { Log.d("MistyRobotManager", "Scansione terminata!") }
-                    wifiTimerHandler.postDelayed(wifiTimerRunnable!!, 2000)
                 }
             }
         }
@@ -77,15 +73,20 @@ class MistyRobotManager(private val bluetoothConnection: MistyBluetoothConnectio
 
     fun connettiAWifi(ssid: String, password: String, onResult: (Boolean) -> Unit) {
         this.onWifiConnectionResultCallback = onResult
-
-        val payloadString = "$ssid\u0000$password"
-        val payloadBytes = payloadString.toByteArray(Charsets.UTF_8)
-
+        // 0x00 (null byte) is the official Misty BLE separator between SSID and password
+        val payloadBytes = ssid.toByteArray(Charsets.UTF_8) +
+                byteArrayOf(0x00.toByte()) +
+                password.toByteArray(Charsets.UTF_8)
         commandSender.inviaComandoComplesso(8, payloadBytes)
     }
 
     fun disconnetti() {
         bluetoothConnection.disconnect()
-        wifiTimerRunnable?.let { wifiTimerHandler.removeCallbacks(it) }
+    }
+
+    fun close() {
+        disconnetti()
+        scope.cancel()
+        commandSender.close()
     }
 }

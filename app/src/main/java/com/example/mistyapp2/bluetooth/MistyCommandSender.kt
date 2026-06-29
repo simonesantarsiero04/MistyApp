@@ -1,9 +1,18 @@
-﻿package com.example.mistyapp2.bluetooth
+package com.example.mistyapp2.bluetooth
 
 import android.util.Log
+import com.example.mistyapp2.MistyConstants
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.ceil
 
 class MistyCommandSender(private val bluetoothConnection: MistyBluetoothConnection) {
+
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     fun inviaComandoComplesso(commandId: Int, payloadBytes: ByteArray) {
         val maxFrameDataBytes = 17
@@ -16,7 +25,7 @@ class MistyCommandSender(private val bluetoothConnection: MistyBluetoothConnecti
             pacchetto[1] = cmdByte2
             pacchetto[2] = 0x03
             System.arraycopy(payloadBytes, 0, pacchetto, 3, payloadBytes.size)
-            bluetoothConnection.inviaComando(pacchetto)
+            scope.launch { bluetoothConnection.inviaComando(pacchetto) }
         } else {
             val frameCount = ceil(payloadBytes.size.toDouble() / maxFrameDataBytes).toInt()
             Log.d("MistyCommandSender", "Payload lungo. Divido in $frameCount pacchetti per il comando $commandId.")
@@ -36,9 +45,9 @@ class MistyCommandSender(private val bluetoothConnection: MistyBluetoothConnecti
             System.arraycopy(frameCountBytes, 0, metaPacchetto, 3, 4)
             System.arraycopy(jsonMetadata, 0, metaPacchetto, 7, jsonMetadata.size)
 
-            Thread {
+            scope.launch {
                 bluetoothConnection.inviaComando(metaPacchetto)
-                Thread.sleep(100) // Delay ufficiale di Misty
+                delay(MistyConstants.BLE_FRAME_DELAY_MS)
 
                 for (i in 0 until frameCount) {
                     val isEnd = (i == frameCount - 1)
@@ -55,9 +64,11 @@ class MistyCommandSender(private val bluetoothConnection: MistyBluetoothConnecti
                     System.arraycopy(chunk, 0, chunkPacchetto, 3, chunk.size)
 
                     bluetoothConnection.inviaComando(chunkPacchetto)
-                    Thread.sleep(100) // Delay ufficiale di Misty
+                    delay(MistyConstants.BLE_FRAME_DELAY_MS)
                 }
-            }.start()
+            }
         }
     }
+
+    fun close() { scope.cancel() }
 }

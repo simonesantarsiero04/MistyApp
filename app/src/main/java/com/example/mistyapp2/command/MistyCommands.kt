@@ -1,7 +1,9 @@
-﻿package com.example.mistyapp2.command
+package com.example.mistyapp2.command
+
+import com.example.mistyapp2.MistyConstants
 
 // Pattern: Command — implementazioni concrete dei comandi REST verso Misty.
-// Classi parametrizzate â†’ data class; singleton senza parametri â†’ object.
+// Classi parametrizzate → data class; singleton senza parametri → object.
 
 // --- MOVIMENTO ---
 
@@ -125,28 +127,8 @@ data class PlayAudioCommand(val fileName: String, val volume: Int = 100) : Misty
 
 // --- QUERY (GET) ---
 
-// I parametri di TakePictureCommand vengono restituiti da toBody() e usati
-// come query string dal RestClient (le GET non hanno corpo JSON)
-data class TakePictureCommand(
-    val fileName: String,
-    val displayOnScreen: Boolean = false
-) : MistyCommand {
-    override val endpoint = "api/cameras/take-picture"
-    override val method = HttpMethod.GET
-    override fun toBody() = mapOf<String, Any>(
-        "FileName" to fileName,
-        "DisplayOnScreen" to displayOnScreen
-    )
-}
-
 object GetSkillsQuery : MistyCommand {
     override val endpoint = "api/skills"
-    override val method = HttpMethod.GET
-    override fun toBody() = emptyMap<String, Any>()
-}
-
-object GetImagesQuery : MistyCommand {
-    override val endpoint = "api/images/list"
     override val method = HttpMethod.GET
     override fun toBody() = emptyMap<String, Any>()
 }
@@ -185,14 +167,15 @@ data class DisconnectWifiCommand(val networkId: String) : MistyCommand {
 
 // --- CAMERA / VIDEO ---
 
-// POST /api/videostreaming/start — avvia lo stream WebSocket binario; porta deve essere 1024-65535
-// Misty richiede i parametri sia come query string che nel body JSON (testato nel browser)
-data class StartVideoStreamCommand(val port: Int = 5678) : MistyCommand {
-    override val endpoint = "api/videostreaming/start?port=$port&rotation=90&width=0&height=0&quality=100&overlay=false"
+// POST /api/videostreaming/start — avvia lo stream WebSocket binario
+data class StartVideoStreamCommand(
+    val port: Int = MistyConstants.STREAM_PORT
+) : MistyCommand {
+    override val endpoint = "api/videostreaming/start?port=$port&rotation=${MistyConstants.VIDEO_ROTATION}&width=0&height=0&quality=100&overlay=false"
     override val method = HttpMethod.POST
     override fun toBody() = mapOf<String, Any>(
         "port"     to port,
-        "rotation" to 90,
+        "rotation" to MistyConstants.VIDEO_ROTATION,
         "width"    to 0,
         "height"   to 0,
         "quality"  to 100,
@@ -213,7 +196,7 @@ data class GetImageBase64Query(val fileName: String) : MistyCommand {
     override fun toBody() = mapOf<String, Any>("FileName" to fileName, "Base64" to true)
 }
 
-// GET /api/cameras/rgb — scatta foto RGB e restituisce base64 (non mostrata sullo schermo di Misty)
+// GET /api/cameras/rgb — scatta foto RGB e restituisce base64
 data class TakeRGBPhotoCommand(val fileName: String) : MistyCommand {
     override val endpoint = "api/cameras/rgb"
     override val method = HttpMethod.GET
@@ -225,24 +208,7 @@ data class TakeRGBPhotoCommand(val fileName: String) : MistyCommand {
     )
 }
 
-// Include Base64=true per ricevere i byte dell'immagine nella risposta JSON
-data class TakePictureBase64Query(val fileName: String) : MistyCommand {
-    override val endpoint = "api/cameras/take-picture"
-    override val method = HttpMethod.GET
-    override fun toBody() = mapOf<String, Any>(
-        "FileName"        to fileName,
-        "DisplayOnScreen" to false,
-        "Base64"          to true
-    )
-}
-
 // --- ACTIONS ---
-
-object GetActionsQuery : MistyCommand {
-    override val endpoint = "api/actions"
-    override val method = HttpMethod.GET
-    override fun toBody() = emptyMap<String, Any>()
-}
 
 // POST /api/actions/start — esegue un'azione per nome (es. "hug", "hi")
 data class RunActionCommand(val name: String) : MistyCommand {
